@@ -6,14 +6,22 @@ import json
 import math
 import glob
 import argparse
+import re
 import pandas as pd
 
 
-PROMPT_TEMPLATE = """You are an English speaking test rater. Score the student's spoken response on four dimensions based on the rubric below. The question text will be provided separately. Evaluate relevance to that question.
+DEFAULT_ASA_SCORES = ["content", "pronunciation", "vocabulary"]
+ASPECT_DESCRIPTIONS = {
+    "content": "topic relevance, coherence, richness",
+    "pronunciation": "accuracy, rate, fluency",
+    "vocabulary": "word use, grammar correctness",
+}
+
+PROMPT_TEMPLATE = """You are an English speaking test rater. Score the student's spoken response based on the rubric below. The question text will be provided separately. Evaluate relevance to that question.
 
 <<QUESTION>>
 
-Use integer score levels 1-8 for each dimension:
+Use integer score levels 1-8 for each scoring aspect:
 - 1 = very low
 - 2 = low
 - 3 = basic
@@ -23,15 +31,13 @@ Use integer score levels 1-8 for each dimension:
 - 7 = very good
 - 8 = excellent
 
-Scoring dimensions:
-1) content: topic relevance, coherence, richness
-2) pronunciation: accuracy, rate, fluency
-3) vocabulary: word use, grammar correctness
-4) holistic: overall performance
+Scoring aspects:
+<<SCORING_ASPECTS>>
 
 Output format requirements:
 - Output exactly one JSON object.
-- Keys must be exactly: "content", "vocabulary", "pronunciation", "holistic"
+- The JSON object must contain exactly one top-level key: "asa_scores".
+- "asa_scores" must contain exactly these keys: <<SCORE_KEYS>>.
 - Each value must be an integer from 1 to 8.
 """
 
@@ -62,7 +68,7 @@ def build_text(score_dict, language="English", include_tsv_text=False, transcrip
 
     if include_tsv_text and transcript is not None:
         transcript = str(transcript).strip()
-        score_dict["asr_text"] = transcription
+        score_dict["asr_text"] = transcript
 
     score_json = json.dumps(score_dict, ensure_ascii=False)
     return f"language {language}<asr_text>{score_json}", score_dict
@@ -105,29 +111,53 @@ def build_prompt_from_text_id(text_id, prompt_info):
     return prompt.strip()
 
 
-def build_full_prompt(question_prompt: str) -> str:
-    if question_prompt:
-        return PROMPT_TEMPLATE.replace("<<QUESTION>>", question_prompt)
-    return PROMPT_TEMPLATE
+def parse_scores(scores_arg):
+    if not scores_arg:
+        return list(DEFAULT_ASA_SCORES)
+
+    parts = re.split(r"[\s,]+", scores_arg.strip())
+    scores = []
+    for part in parts:
+        if not part:
+            continue
+        if part not in ASPECT_DESCRIPTIONS:
+            valid = ", ".join(DEFAULT_ASA_SCORES)
+            raise ValueError(f"Unsupported score aspect: {part}. Valid aspects: {valid}")
+        if part not in scores:
+            scores.append(part)
+
+    if not scores:
+        raise ValueError("No valid score aspects were provided")
+    return scores
+
+
+def build_scoring_aspects_text(scores):
+    lines = []
+    for idx, score in enumerate(scores, start=1):
+        lines.append(f"{idx}) {score}: {ASPECT_DESCRIPTIONS[score]}")
+    return "\n".join(lines)
+
+
+def build_full_prompt(question_prompt: str, scores) -> str:
+    prompt = PROMPT_TEMPLATE.replace("<<QUESTION>>", question_prompt or "")
+    prompt = prompt.replace("<<SCORING_ASPECTS>>", build_scoring_aspects_text(scores))
+    score_keys = ", ".join(f'"{score}"' for score in scores)
+    prompt = prompt.replace("<<SCORE_KEYS>>", score_keys)
+    return prompt
 
 
 def convert_one_tsv(
     tsv_path,
     jsonl_path,
     prompt_info,
+    scores,
     language="English",
     include_tsv_text=False,
     include_holistic=False,
 ):
     df = pd.read_csv(tsv_path, sep="\t")
 
-    required_cols = [
-        "text_id",
-        "wav_path",
-        "content",
-        "pronunciation",
-        "vocabulary",
-    ]
+    required_cols = ["text_id", "wav_path"] + list(scores)
     missing = [c for c in required_cols if c not in df.columns]
     if missing:
         raise ValueError(
@@ -144,13 +174,12 @@ def convert_one_tsv(
         for _, row in df.iterrows():
             text_id = str(row["text_id"]).strip()
             question_prompt = build_prompt_from_text_id(text_id, prompt_info)
-            prompt = build_full_prompt(question_prompt)
+            prompt = build_full_prompt(question_prompt, scores)
 
             score_dict = {
                 "asa_scores": {
-                    "content": normalize_value(row["content"]),
-                    "vocabulary": normalize_value(row["vocabulary"]),
-                    "pronunciation": normalize_value(row["pronunciation"]),
+                    score_name: normalize_value(row[score_name])
+                    for score_name in scores
                 }
             }
 
@@ -207,6 +236,12 @@ def main():
         help='Language string used in text field, default: "English"',
     )
     parser.add_argument(
+        "--scores",
+        type=str,
+        default="content pronunciation vocabulary",
+        help='Scoring aspects to include, e.g. "content" or "content pronunciation vocabulary"',
+    )
+    parser.add_argument(
         "--include_tsv_text",
         action="store_true",
         help="If set, append TSV column `text` after <asr_text>",
@@ -235,6 +270,9 @@ def main():
     with open(args.prompt_info_fn, "r", encoding="utf-8") as f:
         prompt_info = json.load(f)
 
+    scores = parse_scores(args.scores)
+    print(f"Using score aspects: {' '.join(scores)}")
+
     pattern = (
         os.path.join(args.tsv_root, "**", "*.tsv")
         if args.recursive
@@ -258,6 +296,7 @@ def main():
                 tsv_path=tsv_path,
                 jsonl_path=jsonl_path,
                 prompt_info=prompt_info,
+                scores=scores,
                 language=args.language,
                 include_tsv_text=args.include_tsv_text,
                 include_holistic=args.include_holistic,
