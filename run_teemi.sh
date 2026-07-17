@@ -39,6 +39,25 @@ test_sets="test"
 . ./local/parse_options.sh
 . ./path.sh
 
+default_scores="content pronunciation vocabulary"
+single_scores="content pronunciation vocabulary"
+
+if echo "$single_scores" | tr ' ' '\n' | grep -qx "$score"; then
+    if [ "$scores" = "$default_scores" ]; then
+        scores="$score"
+        echo "[INFO] score=$score detected as single-aspect; using scores=$scores"
+    elif [ "$scores" != "$score" ]; then
+        echo "[ERROR] For single-aspect score='$score', scores must be '$score'. Got: '$scores'"
+        exit 1
+    fi
+elif [ "$score" = "multi_task" ]; then
+    if [ -z "$scores" ]; then
+        scores="$default_scores"
+    fi
+else
+    echo "[WARNING] score='$score' is a custom experiment tag; scores='$scores' defines the scoring aspects."
+fi
+
 if [ ! -f "$train_conf" ]; then
     echo "[ERROR] train_conf not found: $train_conf"
     exit 1
@@ -62,7 +81,7 @@ if [ $stage -le 0 ] && [ $stop_stage -ge 0 ]; then
             --tsv_root $src_data_dir \
             --jsonl_root $dst_data_dir \
             --prompt_info_fn /share/corpus/2023_teemiv2/prompts.json \
-            --include_holistic
+            --scores "$scores"
     done
 fi
 
@@ -162,12 +181,6 @@ if [ $stage -le 4 ] && [ $stop_stage -ge 4 ]; then
     result_root=${exp_root}/${score}
 
     for test_set in $test_sets; do
-        pred_path=${result_root}/content/${test_set}/predictions.txt
-        if [ ! -f "$pred_path" ]; then
-            echo "[WARNING] aggregated prediction file not found: $pred_path"
-            continue
-        fi
-
         # utterance-level
         python local/visualization.py \
             --result_root $result_root \
